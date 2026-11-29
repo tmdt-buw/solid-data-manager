@@ -74,7 +74,7 @@ export async function renameFolder({ source, target, podRoot, webId, fetcher, jo
   };
   const update = async (url, bytes, type, etag, container = false) => {
     const response = await request(url, { method: 'PUT', headers: { 'Content-Type': type, ...(etag ? { 'If-Match': etag } : { 'If-None-Match': '*' }), ...(container ? { Link: `<${LDP}BasicContainer>; rel="type"` } : {}) }, body: bytes });
-    if (!response.ok) throw Error('A conditional write failed. Existing files were preserved.');
+    if (!response.ok) throw Object.assign(Error('A conditional write failed. Existing files were preserved.'), { status: response.status });
     return response;
   };
   const verified = async (url, bytes) => {
@@ -145,12 +145,32 @@ export async function renameFolder({ source, target, podRoot, webId, fetcher, jo
         if (record.copied[r.url]?.complete) continue;
         let state = record.copied[r.url];
         if (!state) {
-          await update(dest, encoder.encode(r.container ? `<> a <${LDP}BasicContainer>.` : ''), r.container ? 'text/turtle' : r.type, null, r.container);
-          const created = await read(dest); total -= created.bytes.length; count--;
-          if (r.container && children(decoder.decode(created.bytes), dest).length) throw Error('The destination changed. Rename stopped.');
-          state = record.copied[r.url] = { etag: created.etag }; await save();
+          state = record.copied[r.url] = { marker: crypto.randomUUID(), created: false };
+          await save();
+        }
+        if (!state.etag && !state.created) {
+          const placeholder = encoder.encode(r.container ? '' : state.marker);
+          try {
+            const receipt = await update(dest, placeholder, r.container ? 'text/turtle' : 'application/octet-stream', null, r.container);
+            const tag = receipt.headers.get('etag');
+            state.receiptTag = tag && !tag.startsWith('W/') ? tag : null;
+          } catch (error) {
+            // A container representation carries no portable creation token. Never
+            // adopt an existing container when the original PUT was not acknowledged.
+            if (error.status !== 412 || r.container) throw error;
+            await verified(dest, placeholder);
+          }
+          state.created = true;
+          await save(); // Record the acknowledged creation before the first follow-up read.
         }
         let targetInfo = await read(dest); total -= targetInfo.bytes.length; count--;
+        if (!state.etag) {
+          if ((state.receiptTag && state.receiptTag !== targetInfo.etag) ||
+              (r.container ? children(decoder.decode(targetInfo.bytes), dest).length :
+                targetInfo.hash !== await hash(encoder.encode(state.marker)))) throw Error('The destination changed. Rename stopped.');
+          state.etag = targetInfo.etag;
+          await save();
+        }
         if (targetInfo.etag !== state.etag) {
           // A lost response can leave the final bytes already written; accept
           // only the exact expected representation, never arbitrary new data.
@@ -287,4 +307,23 @@ export async function renameFolder({ source, target, podRoot, webId, fetcher, jo
     error.partial = !['planning','backed-up'].includes(record.phase);
     throw error;
   }
+}
+
+export const canCancelFolderRename = record => ['planning', 'backed-up', 'copying'].includes(record.phase);
+
+export async function cancelFolderRename(record, journal, worker) {
+  const latest = (await journal.pending()).find(item => item.id === record.id);
+  if (!latest || !canCancelFolderRename(latest)) throw Error('This rename must be resumed.');
+  await worker.call('cancel', latest);
+  const cancelled = { ...latest, phase: 'cancelled' };
+  await journal.save(cancelled);
+  return cancelled;
+}
+
+export function withRenameLock(webId, callback) {
+  if (!navigator.locks) return callback();
+  return navigator.locks.request('solid-data-manager-rename:' + webId, { ifAvailable: true }, lock => {
+    if (!lock) throw Error('Another tab is renaming a folder.');
+    return callback();
+  });
 }

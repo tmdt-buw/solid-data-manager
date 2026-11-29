@@ -52,7 +52,11 @@ const managedPredicates = new Set([LDP+'contains', 'http://purl.org/dc/terms/mod
 export function customMetadata(text, url) {
   return parseRdf(text, url).filter(q => !managedPredicates.has(q.predicate.value) && !(q.predicate.value === 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' && [LDP+'Resource',LDP+'Container',LDP+'BasicContainer'].includes(q.object.value)));
 }
-export const metadataSignature = (text, url) => JSON.stringify(customMetadata(text, url).map(q => JSON.stringify([q.subject,q.predicate,q.object,q.graph])).sort());
+export function rdfSignature(quads) {
+  const keys = quads.map(q => JSON.stringify([q.subject, q.predicate, q.object, q.graph]));
+  return JSON.stringify([...new Set(keys)].sort());
+}
+export const metadataSignature = (text, url) => rdfSignature(customMetadata(text, url));
 export function relocateConnectionIndex(json, source, target) {
   if (!['Custom API Response','Home Assistant Entities'].includes(json?.profile) || !Array.isArray(json.entries)) return null;
   const copy = JSON.parse(JSON.stringify(json));

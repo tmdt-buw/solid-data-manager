@@ -18,7 +18,10 @@ const RenameItemModal = ({ show, onClose, onRename, currentName, progress = "" }
     if (!trimmed || busy) return;
     setBusy(true); setError("");
     try { await onRename(trimmed); onClose(); }
-    catch (failure) { setError(t(failure.message || "Rename failed.")); }
+    catch (failure) {
+      const message = t(failure.message || "Rename failed.");
+      setError(failure.checkDestination ? message + " " + t("Check the destination for a partial copy.") : message);
+    }
     finally { setBusy(false); }
   };
 

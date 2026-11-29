@@ -1,6 +1,6 @@
 import { createHash, webcrypto } from 'crypto';
 import { serialize, deserialize } from 'v8';
-import { renameFolder, folderRenameTarget } from './renameFolder';
+import { renameFolder, folderRenameTarget, cancelFolderRename } from './renameFolder';
 import { relocated, relocateRdf, parseRdf, children, relocateConnectionIndex, metadataSignature } from './folderRenameRdf';
 const root='https://pod.example/alice/', webId=root+'profile/card#me', source=root+'connections/test/old/', target=root+'connections/test/new/';
 const bytes=text=>new TextEncoder().encode(text), text=value=>new TextDecoder().decode(value), copy=value=>deserialize(serialize(value));
@@ -70,6 +70,36 @@ test('a partial delete resumes without losing copied files or changing source ba
 test('a destination permission change is never silently accepted',async()=>{
  const f=fixture();let changed=false;f.worker.call=async action=>{if(action==='commit'&&!changed){changed=true;f.add(target+'.acl','<> <https://example.org/p> "different".','text/turtle');}};
  await expect(f.run()).rejects.toThrow(/verified/);expect(f.files.has(source)).toBe(true);
+});
+test('a connection drop before the first destination read resumes from the saved creation receipt', async () => {
+ const f = fixture();
+ let interrupted = false;
+ f.intercept = async (url, init) => {
+   if (!interrupted && url === target && (init.method || 'GET') === 'GET' && f.files.has(target)) {
+     interrupted = true;
+     throw Error('connection dropped after create');
+   }
+ };
+ await expect(f.run()).rejects.toThrow('connection dropped after create');
+ const [record] = f.records.values();
+ expect(record.copied[source].created).toBe(true);
+ expect((await f.run(record)).phase).toBe('done');
+ expect(f.writes.filter(([method,url]) => method === 'PUT' && url === target)).toHaveLength(1);
+});
+test('an ambiguous or legacy creation can be stopped without changing either tree', async () => {
+ const f = fixture();
+ const record = {id:'pending', source,target,webId,podRoot:root, phase:'copying',copied:{},resources:[]};
+ f.add(target,'','text/turtle'); f.add(target+'keep.txt','keep');
+ f.journal.pending = async () => [record];
+ const stopped = await cancelFolderRename(record,f.journal,f.worker);
+ expect(stopped.phase).toBe('cancelled');
+ expect(f.calls).toEqual(['cancel']);
+ expect(f.writes).toEqual([]);
+ expect(f.files.has(source)).toBe(true);
+ expect(f.files.has(target+'keep.txt')).toBe(true);
+ f.journal.pending = async () => [{...record,phase:'references'}];
+ await expect(cancelFolderRename(record,f.journal,f.worker)).rejects.toThrow(/resumed/);
+ expect(f.calls).toHaveLength(1);
 });
 test('invalid traversal, reserved paths and external containment are rejected',()=>{
  for(const name of ['..','a/b','a\\b','file.acl','a\nb'])expect(()=>folderRenameTarget(source,new URL('..',source).href,name,root)).toThrow();

@@ -20,10 +20,12 @@ import session from "../solidSession";
 import { uploadFileVerified, uploadErrorMessage } from "../uploadFiles";
 import { uriFromSearch } from "../navigationTarget";
 import { resolvePodNavigation, navigationErrorMessage } from "../podNavigation";
-import { renameFolder, folderRenameTarget } from "../renameFolder";
+import { renameFolder, folderRenameTarget, canCancelFolderRename, cancelFolderRename, withRenameLock } from "../renameFolder";
 import { createRenameJournal, downloadRenameBackup } from "../folderRenameBackup";
 import { createRenameWorker } from "../folderRenameWorker";
 import { renameResource } from "../renameResource";
+import { namedFile, createOnly } from "../podFiles";
+import { transferResources } from "../transferResources";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import {
   faFolder,
@@ -474,6 +476,8 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
   const [renameCurrentName, setRenameCurrentName] = useState("");
   const [newFileOpen, setNewFileOpen] = useState(false);
   const [newFileName, setNewFileName] = useState("");
+  const [newFileError, setNewFileError] = useState("");
+  const [creatingFile, setCreatingFile] = useState(false);
   const [shareTargets, setShareTargets] = useState([]);
   const [bulkDeleteTargets, setBulkDeleteTargets] = useState([]);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
@@ -736,20 +740,20 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
 
   const handleCreateFile = async () => {
     const name = newFileName.trim();
-    if (!name) return;
-    const fileUrl = currentUrl + name;
+    if (!name || creatingFile) return;
+    setCreatingFile(true);
+    setNewFileError("");
     try {
       const blob = new Blob([""], { type: guessContentType(name, "text/plain") });
-      await overwriteFile(fileUrl, blob, {
-        contentType: blob.type,
-        fetch: noCacheFetch,
-      });
-      await loadItems(currentUrl);
-    } catch {
-      showAlert("Failed to create file.");
-    } finally {
+      await createOnly(noCacheFetch, namedFile(currentUrl, name), blob, blob.type);
       setNewFileOpen(false);
       setNewFileName("");
+      await loadItems(currentUrl);
+    } catch (error) {
+      setNewFileError(error.status === 412 ? "A file with this name already exists." :
+        error.message === "Invalid file name." ? error.message : "Failed to create file.");
+    } finally {
+      setCreatingFile(false);
     }
   };
 
@@ -862,7 +866,7 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
     setRenameModalOpen(true);
   };
 
-  const performRename = async (url, newName, recovery = null) => {
+  const performRename = (url, newName, recovery = null) => withRenameLock(webId, async () => {
     if (renameBusy.current) return;
     renameBusy.current = true; setResumeError("");
     try {
@@ -881,7 +885,7 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
         setLastRenameBackup(completed);
       } else {
         await renameResource({ url, parentUrl: currentUrl, name: newName,
-          fetcher: noCacheFetch, write: overwriteFile, remove: deleteFile, reload: loadItems });
+          fetcher: noCacheFetch, reload: loadItems });
       }
     } catch (error) {
       if (error.partial) error.message = "Rename paused. Files and backup are retained. Use Resume rename to continue.";
@@ -890,7 +894,7 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
       renameBusy.current = false; setRenameProgress("");
       createRenameJournal(webId).pending().then(setPendingRenames).catch(() => {});
     }
-  };
+  });
 
   const handleRenameSubmit = async (newName) => {
     await performRename(renameTargetUrl, newName);
@@ -902,6 +906,24 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
   const resumeRename = async record => {
     try { await performRename(record.source, "", record); }
     catch (error) { setResumeError(error.message); }
+  };
+
+  const stopRename = async record => {
+    try {
+      await withRenameLock(webId, async () => {
+        if (renameBusy.current) return;
+        renameBusy.current = true;
+        setRenameProgress("Stopping rename...");
+        setResumeError("");
+        try {
+          const journal = createRenameJournal(webId);
+          const worker = await createRenameWorker(noCacheFetch, webId);
+          const stopped = await cancelFolderRename(record, journal, worker);
+          setLastRenameBackup(stopped);
+          setPendingRenames(await journal.pending());
+        } finally { renameBusy.current = false; setRenameProgress(""); }
+      });
+    } catch (error) { setResumeError(error.message); }
   };
 
   const uploadFile = () => {
@@ -994,8 +1016,9 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
           loadShareAgents(updatedAcl);
         }
       }
+      return true;
     } catch {
-      showAlert("Sharing failed.");
+      return false;
     }
   };
 
@@ -1063,9 +1086,7 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
         }
         let text = await res.text();
         if (!active) return;
-        if (getExtension(previewItem.name) === 'json') {
-          try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* Show invalid JSON as text. */ }
-        } else if (!isEditablePreview(previewItem)) {
+        if (!isEditablePreview(previewItem)) {
           text = text.slice(0, 5000);
         }
         setPreviewKind('text');
@@ -1087,44 +1108,14 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
     };
   }, [previewItem]);
 
-  const normalizeFolderUrl = (url) => (url.endsWith("/") ? url : `${url}/`);
-
-  const copyRecursive = async (srcUrl, destUrl) => {
-    if (srcUrl.endsWith("/")) {
-      await createContainerAt(destUrl, { fetch: noCacheFetch });
-      const dataset = await getSolidDataset(srcUrl, { fetch: noCacheFetch });
-      const contained = getContainedResourceUrlAll(dataset);
-      for (const item of contained) {
-        const name = decodeURIComponent(item.replace(srcUrl, "").replace(/\/$/, ""));
-        const target = `${destUrl}${name}${item.endsWith("/") ? "/" : ""}`;
-        await copyRecursive(item, target);
-      }
-    } else {
-      const res = await noCacheFetch(srcUrl);
-      const data = await res.blob();
-      await overwriteFile(destUrl, data, {
-        contentType: res.headers.get("Content-Type") || "application/octet-stream",
-        fetch: noCacheFetch,
-      });
-    }
-  };
-
   const moveOrCopyItems = async (urls, targetFolderUrl, copyMode) => {
-    const target = normalizeFolderUrl(targetFolderUrl);
     try {
-      for (const url of urls) {
-        const safeSourceUrl = validateContainedResourceUrl(currentUrl, url);
-        const trimmed = safeSourceUrl.replace(/\/$/, "");
-        const name = decodeURIComponent(trimmed.split("/").pop() || "");
-        const destUrl = `${target}${name}${safeSourceUrl.endsWith("/") ? "/" : ""}`;
-        await copyRecursive(safeSourceUrl, destUrl);
-        if (!copyMode) {
-          await deleteRecursive(safeSourceUrl);
-        }
-      }
-      await loadItems(currentUrl);
-    } catch {
-      showAlert("Move/Copy failed.");
+      await transferResources({ urls, sourceFolder: currentUrl, targetFolder: targetFolderUrl, copy: copyMode, fetcher: noCacheFetch });
+    } catch (error) {
+      const reason = t(error.message || "Move/Copy failed.");
+      showAlert(error.checkDestination ? reason + " " + t("Check both locations for files already copied.") : reason);
+    } finally {
+      await loadItems(currentUrl, { reportError: false });
     }
   };
 
@@ -1223,7 +1214,7 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
             copiedUrl={copiedLink?.url}
             downloading={Boolean(downloadProgress)}
             onNewFolder={() => setFolderModalOpen(true)}
-            onNewFile={() => setNewFileOpen(true)}
+            onNewFile={() => { setNewFileError(""); setNewFileOpen(true); }}
             onHeaderAction={(action) => {
               const selected = Array.from(selectedItems);
               const primary = selected.length ? selected[0] : null;
@@ -1277,6 +1268,7 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
               <span className="modal-title">New file</span>
               <button
                 className="modal-close"
+                disabled={creatingFile}
                 onClick={() => {
                   setNewFileOpen(false);
                   setNewFileName("");
@@ -1293,14 +1285,17 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
                   className="modal-input"
                   type="text"
                   value={newFileName}
-                  onChange={(e) => setNewFileName(e.target.value)}
+                  disabled={creatingFile}
+                  onChange={(e) => { setNewFileName(e.target.value); setNewFileError(""); }}
                   placeholder="example.txt"
                 />
+                {newFileError && <p role="alert" className="sdm-rename-error">{t(newFileError)}</p>}
               </div>
             </div>
             <div className="modal-footer">
               <button
                 className="btn btn-secondary"
+                disabled={creatingFile}
                 onClick={() => {
                   setNewFileOpen(false);
                   setNewFileName("");
@@ -1308,7 +1303,7 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
               >
                 Cancel
               </button>
-              <button className="btn btn-primary" onClick={handleCreateFile}>
+              <button className="btn btn-primary" onClick={handleCreateFile} disabled={creatingFile || !newFileName.trim()}>
                 Create
               </button>
             </div>
@@ -1316,6 +1311,9 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
         </div>
       )}
       <ShareFileModal
+        key={shareModalOpen ? shareTargets.join("|") : "closed"}
+        multiple={shareTargets.length > 1}
+        ownWebId={webId}
         show={shareModalOpen}
         onClose={() => {
           setShareModalOpen(false);
@@ -1327,7 +1325,7 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
         onRemove={handleRemoveShare}
         existing={shareAgents}
       />
-      {lastRenameBackup && <div className="sdm-rename-recovery" role="status"><strong>{t("Folder renamed")}</strong><div><button className="btn btn-secondary" onClick={() => downloadRenameBackup(lastRenameBackup)}>{t("Download backup")}</button><button className="btn btn-secondary" onClick={() => setLastRenameBackup(null)}>{t("Close")}</button></div></div>}
+      {lastRenameBackup && <div className="sdm-rename-recovery" role="status"><strong>{t(lastRenameBackup.phase === "cancelled" ? "Rename stopped. Check the destination for partial copies." : "Folder renamed")}</strong><div><button className="btn btn-secondary" disabled={!lastRenameBackup.resources?.length} onClick={() => downloadRenameBackup(lastRenameBackup)}>{t("Download backup")}</button><button className="btn btn-secondary" onClick={() => setLastRenameBackup(null)}>{t("Close")}</button></div></div>}
       {renameProgress && !renameModalOpen && <div className="modal-overlay sdm-modal-overlay"><div className="modal-box" role="dialog" aria-modal="true" aria-label={t("Renaming...")}><p role="status">{t(renameProgress)}</p></div></div>}
       {pendingRenames.length > 0 && <div className="sdm-rename-recovery" role="status">
         <strong>{t("Unfinished folder rename")}</strong>
@@ -1335,6 +1333,8 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
         {pendingRenames.map(record => <div key={record.id}>
           <span>{decodeURIComponent(new URL(record.source).pathname)} → {decodeURIComponent(new URL(record.target).pathname)}</span>
           <button className="btn btn-primary" disabled={!!renameProgress} onClick={() => resumeRename(record)}>{t("Resume rename")}</button>
+          {canCancelFolderRename(record) && <button className="btn btn-secondary" disabled={!!renameProgress}
+            onClick={() => stopRename(record)}>{t("Stop and keep both locations")}</button>}
           <button className="btn btn-secondary" disabled={!record.resources?.length} onClick={() => downloadRenameBackup(record)}>{t("Download backup")}</button>
         </div>)}
         {renameProgress && <p>{t(renameProgress)}</p>}
@@ -1490,6 +1490,7 @@ export default function DataManager({ webId, headerUser, onLogout, headerLanguag
             type="button"
             onClick={() => {
               setContextMenu(null);
+              setNewFileError("");
               setNewFileOpen(true);
             }}
           >

@@ -73,6 +73,52 @@ function readBlobText(blob) {
   });
 }
 
+test("creating an existing name preserves it and keeps the input open to correct the name", async () => {
+  const url = ROOT_URL + "notes.txt";
+  getSolidDataset.mockResolvedValue(datasetWith(url));
+  session.fetch.mockImplementation(async (resource, init = {}) => {
+    if (init.method === "PUT") {
+      expect(resource).toBe(url);
+      expect(init.headers.get("If-None-Match")).toBe("*");
+      return {ok:false,status:412};
+    }
+    return mockHeadResponse();
+  });
+  render(<DataManager webId={WEB_ID} />);
+  await screen.findByText("notes.txt");
+  fireEvent.click(screen.getByTitle("New file"));
+  const input = screen.getByPlaceholderText("example.txt");
+  fireEvent.change(input, {target:{value:"notes.txt"}});
+  fireEvent.click(screen.getByRole("button", {name:"Create"}));
+  expect(await screen.findByRole("alert")).toHaveTextContent("A file with this name already exists.");
+  expect(input).toHaveValue("notes.txt");
+  expect(overwriteFile).not.toHaveBeenCalled();
+});
+
+test("editing a JSON label preserves the exact original number and whitespace", async () => {
+  const url = ROOT_URL + "data.json";
+  const source = '{"id":9007199254740993,  "name":"old"}\n';
+  getSolidDataset.mockResolvedValue(datasetWith(url));
+  session.fetch.mockImplementation(async (_url, init = {}) => init.method === "HEAD" ? mockHeadResponse() :
+    {ok:true,headers:new Headers({"Content-Type":"application/json"}),text:async () => source});
+  overwriteFile.mockResolvedValue({});
+  const {container} = render(<DataManager webId={WEB_ID} />);
+  fireEvent.click((await screen.findByText("data.json")).closest("tr"));
+  fireEvent.click(screen.getByTitle("Preview"));
+  fireEvent.click(await screen.findByRole("button",{name:"Edit file"}));
+  const input = container.querySelector(".preview-editor");
+  expect(input).toHaveValue(source);
+  const edited = source.replace("old","new");
+  fireEvent.change(input,{target:{value:edited}});
+  fireEvent.click(screen.getByRole("button",{name:"Cancel"}));
+  fireEvent.click(screen.getByRole("button",{name:"Edit file"}));
+  expect(container.querySelector(".preview-editor")).toHaveValue(source);
+  fireEvent.change(container.querySelector(".preview-editor"),{target:{value:edited}});
+  fireEvent.click(screen.getByRole("button",{name:"Save changes"}));
+  await waitFor(() => expect(overwriteFile).toHaveBeenCalled());
+  expect(await readBlobText(overwriteFile.mock.calls[0][1])).toBe(edited);
+});
+
 async function confirmSelectedItemsDelete() {
   fireEvent.click(screen.getByTitle("Delete"));
   const confirmMessage = await screen.findByText(

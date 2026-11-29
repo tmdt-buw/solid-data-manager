@@ -63,6 +63,10 @@ For the Manager, catalog, worker and shared login, use the [central local guide]
 
 ## Uploads, direct links and previews
 
+**New file** requires an unused name. **Copy** and **Move** also protect existing destination files. A move verifies the copied file contents and the source versions before removing originals. If another application adds data during a folder move, check both folders for completed copies. JSON editing preserves the original numeric IDs and whitespace.
+
+**Share** starts with read access. Choose append, write or permission management explicitly for the recipient. Write access includes append. The dialog also lists each named recipient's current permissions.
+
 Uploads send the original file bytes. Upload verification checks the stored representation rather than treating a successful HTTP response alone as proof of a complete upload. An interrupted transfer or verification failure is reported; do not interpret a preview limit as a source-file truncation. The Pod server and reverse proxy must also support the intended file size. See `src/uploadFiles.js` and its regression tests for the client contract.
 
 Select one file and choose **Copy link** to copy its direct resource URL. This does not change permissions: another person can use it only if the Pod grants them access. Folder/file navigation also supports the `?uri=` entry point described above.
@@ -135,7 +139,11 @@ Before copying, the browser stores an IndexedDB recovery journal containing orig
 
 Keep the same browser profile for recovery. An interrupted operation appears as **Resume rename**; its writer gate does not expire automatically. Do not clear site storage while it is pending. A lost/conflicting journal requires operator recovery using an explicitly exported backup, if available, and the worker's `resource_moves` table. Do not assume a ZIP exists unless it was downloaded. The coordinator has no authority over unrelated external writers or references in other Pods/applications; those need separate coordination.
 
-The preview worker restricts folder renames to `connections/test/` because Test and Prod share Pods. Pod roots, application system folders and the connection namespace roots cannot be renamed. A managed import must move as a whole target folder. Limits are 128 MiB of backed-up resources, 10,000 reads during discovery and 64 folder levels. Missing control rights, inaccessible references, conflicting destinations and concurrent changes stop the operation. Folder rename does not change the existing single-file rename behavior.
+The preview worker restricts folder renames to `connections/test/` because Test and Prod share Pods. Pod roots, application system folders and the connection namespace roots cannot be renamed. A managed import must move as a whole target folder. Limits are 128 MiB of backed-up resources, 10,000 reads during discovery and 64 folder levels. Missing control rights, inaccessible references, conflicting destinations and concurrent changes stop the operation.
+
+During the initial copy, **Stop and keep both locations** releases the coordinator and retains the originals, backup and partial copies. This is also available for older interrupted operations when the browser has no receipt proving who created the destination. Once reference updates begin, use **Resume rename**.
+
+Single-file renames use the Pod directly. The manager reads the file's WAC rules, prepares and checks the permissions at the new name, verifies the copied bytes and conditionally removes the original. Files inheriting permissions continue to inherit from the same folder. Renaming stops if the Pod's rules or file versions cannot be verified.
 
 
 ## Source development and checks

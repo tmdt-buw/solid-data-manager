@@ -1,3 +1,14 @@
+.sdm-modal-overlay .sdm-share-permissions {
+  border: 0;
+  margin: 1rem 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: .5rem;
+}
+.sdm-share-permissions legend { margin-bottom: .45rem; font-weight: 600; }
+.sdm-share-permissions label { display: flex; align-items: center; gap: .45rem; }
+.sdm-share-permissions input { margin: 0; }
 .sdm-modal-overlay {
   position: fixed;
   inset: 0;

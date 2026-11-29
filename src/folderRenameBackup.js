@@ -21,7 +21,7 @@ export function createRenameJournal(webId) {
       const db = await database();
       try { return await new Promise((resolve, reject) => {
         const request = db.transaction('moves').objectStore('moves').getAll();
-        request.onsuccess = () => resolve(request.result.filter(r => r.webId === webId && r.phase !== 'done'));
+        request.onsuccess = () => resolve(request.result.filter(r => r.webId === webId && !['done', 'cancelled'].includes(r.phase)));
         request.onerror = reject;
       }); } finally { db.close(); }
     },
